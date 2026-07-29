@@ -1,46 +1,46 @@
-#  Library Management System
+# Library Management System
 
-A Python-based Library Management System designed to simplify basic library operations. The application allows users to manage student and book records, issue and return books, search records, and track the availability of books through a simple menu-driven interface.
+A simple menu-driven Library Management System built in Python as a learning project to practice problem-solving, functions, and data handling.
 
-##  Features
+---
 
-- Add Student
-- Display Students
-- Search Student
-- Delete Student
-- Add Book
-- Display Books
-- Search Book
-- Issue Book
-- Return Book
-- Track available book copies
+## Features
 
-##  Technologies Used
+- Add students
+- Display student details
+- Search students
+- Delete students
+- Add books
+- Display books
+- Search books
+- Issue books
+- Return books
 
-- Python 3
-- Functions
-- Lists
-- Dictionaries
+---
 
-##  How to Run
+## Tech Stack
 
-1. Clone the repository.
-2. Open the project folder.
-3. Run the following command:
+- Python
 
-```bash
-python library_management_system.py
+---
+
+## Project Structure
+
+```
+library_management_system.py
 ```
 
-##  What I Learned
+---
 
-While building this project, I learned:
-- Working with functions
-- Using lists and dictionaries effectively
-- Designing a menu-driven application
-- Managing relationships between students and books
-- Using Git and GitHub to version and publish projects
+## How to Run
 
-## 👩‍💻 Author
+1. Clone this repository.
+2. Open the project in VS Code (or any Python IDE).
+3. Run `library_management_system.py`.
 
-**Darshana D Shenoy**
+---
+
+## Project Status
+
+Completed as a personal learning project.
+
