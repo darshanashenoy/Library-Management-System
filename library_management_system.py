@@ -1,22 +1,23 @@
 
-   """
-Library Management System - GUI version (Tkinter)
-A colourful, interactive desktop app. No external libraries needed.
-Data model is the same as the console version:
-    students -> {"name", "roll", "class", "books": [book_id, ...]}
-    books    -> {"id", "name", "author", "copies"}
-"""
-
+import hashlib
+import hmac
+import os
+import sqlite3
 import tkinter as tk
-from tkinter import ttk, messagebox
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from tkinter import messagebox, simpledialog, ttk
 
-# ------------------------------------------------------------------ palette
+# ------------------------------------------------------------------ settings
+LOAN_DAYS = 14          
+FINE_PER_DAY = 2        
+CURRENCY = "₹"
+DB_PATH = os.environ.get("LIBRARY_DB") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "library.db")
+
 # ------------------------------------------------------------------ themes
-# Every colour used by the app lives in these dictionaries, so adding a new
-# theme is just adding another entry here.
+
 THEMES = {
-    "Tropical Aqua": {   # #004D4D #007E7A #00B3A6 #34DCC7 #A6F4EA #E8FFFB
+    "Tropical Aqua": {  
         "SIDEBAR": "#004D4D", "SIDEBAR_HOVER": "#006563", "SIDEBAR_ACTIVE": "#007E7A",
         "BG": "#E8FFFB", "CARD": "#ffffff", "BORDER": "#A6F4EA",
         "TEXT": "#004D4D", "MUTED": "#4a7f7c",
@@ -56,13 +57,15 @@ def apply_theme(name):
 
 
 apply_theme(CURRENT_THEME)
+
 FONT = "Segoe UI"
 
 PAGE_TITLES = {
     "dashboard": ("Dashboard", "Your library at a glance"),
     "students": ("Students", "Register, search and manage students"),
     "books": ("Books", "Build your catalogue and track copies"),
-    "issue": ("Issue / Return", "Lend books and take them back"),
+    "issue": ("Issue / Return", "Lend books, track due dates and collect fines"),
+    "history": ("History", "Every loan, return and fine on record"),
 }
 
 
@@ -93,9 +96,269 @@ def _ink(bg):
 
 
 def make_card(parent, **kw):
-    return tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, **kw)
+    return tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightcolor=BORDER,
+                    highlightthickness=1, **kw)
 
 
+def labelled_entry(parent, label, var, show=None, width=30):
+    tk.Label(parent, text=label.upper(), bg=CARD, fg=MUTED,
+             font=(FONT, 8, "bold")).pack(anchor="w", pady=(14, 4))
+    e = ttk.Entry(parent, textvariable=var, style="Modern.TEntry", width=width,
+                  font=(FONT, 10), show=show or "")
+    e.pack(fill="x")
+    return e
+
+
+def fmt(iso):
+    """'2026-12-10' -> '10 Dec 2026'."""
+    return date.fromisoformat(iso).strftime("%d %b %Y")
+
+
+def fine_for(due_iso, on_date):
+    """Return (days_late, fine) for a loan due on due_iso and returned on on_date."""
+    late = max(0, (on_date - date.fromisoformat(due_iso)).days)
+    return late, late * FINE_PER_DAY
+
+
+def loan_status(due_iso, today=None):
+    """Human text + table tag for a loan that is still out."""
+    today = today or date.today()
+    d = (date.fromisoformat(due_iso) - today).days
+    if d < 0:
+        n = -d
+        return "✖ %d day%s late · %s%d" % (n, "" if n == 1 else "s", CURRENCY, n * FINE_PER_DAY), "out"
+    if d == 0:
+        return "⚠ Due today", "low"
+    return "%s %d day%s left" % ("⚠" if d <= 2 else "✔", d, "" if d == 1 else "s"), \
+        ("low" if d <= 2 else "")
+
+
+def _like(q):
+    """Turn a search word into a safe LIKE pattern."""
+    q = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "%" + q + "%"
+
+
+# ------------------------------------------------------------------ database
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY, salt BLOB NOT NULL, pw_hash BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS students (
+    roll INTEGER PRIMARY KEY, name TEXT NOT NULL, class TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS books (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, author TEXT NOT NULL,
+    copies INTEGER NOT NULL CHECK (copies >= 0));
+CREATE TABLE IF NOT EXISTS loans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    roll INTEGER NOT NULL, student_name TEXT NOT NULL,
+    book_id TEXT NOT NULL, book_name TEXT NOT NULL,
+    issued_on TEXT NOT NULL, due_on TEXT NOT NULL,
+    returned_on TEXT, fine INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+    icon TEXT NOT NULL, text TEXT NOT NULL, colour TEXT NOT NULL);
+"""
+
+
+def _hash(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200000)
+
+
+class Database:
+    """All reading and writing of library data happens here."""
+
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+    # ---- librarians (login)
+    def has_users(self):
+        return self.conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 0
+
+    def create_user(self, username, password):
+        salt = os.urandom(16)
+        try:
+            with self.conn:
+                self.conn.execute("INSERT INTO users VALUES (?, ?, ?)",
+                                  (username, salt, _hash(password, salt)))
+        except sqlite3.IntegrityError:
+            raise ValueError("That username is already taken.")
+
+    def verify_user(self, username, password):
+        row = self.conn.execute("SELECT salt, pw_hash FROM users WHERE username = ?",
+                                (username,)).fetchone()
+        if row is None:
+            _hash(password, b"0" * 16)          # keep timing similar for unknown users
+            return False
+        return hmac.compare_digest(row["pw_hash"], _hash(password, row["salt"]))
+
+    def change_password(self, username, new_password):
+        salt = os.urandom(16)
+        with self.conn:
+            self.conn.execute("UPDATE users SET salt = ?, pw_hash = ? WHERE username = ?",
+                              (salt, _hash(new_password, salt), username))
+
+    # ---- students
+    def add_student(self, roll, name, std):
+        try:
+            with self.conn:
+                self.conn.execute("INSERT INTO students VALUES (?, ?, ?)", (roll, name, std))
+        except sqlite3.IntegrityError:
+            raise ValueError("Roll number %d already exists." % roll)
+
+    def students(self, query=""):
+        p = _like(query)
+        return self.conn.execute(
+            "SELECT * FROM students WHERE lower(name) LIKE ? ESCAPE '\\' "
+            "OR CAST(roll AS TEXT) LIKE ? ESCAPE '\\' ORDER BY roll", (p, p)).fetchall()
+
+    def student(self, roll):
+        return self.conn.execute("SELECT * FROM students WHERE roll = ?", (roll,)).fetchone()
+
+    def delete_student(self, roll):
+        if self.active_loans(roll=roll):
+            raise ValueError("This student still has books. Return them first.")
+        with self.conn:
+            self.conn.execute("DELETE FROM students WHERE roll = ?", (roll,))
+
+    # ---- books
+    def add_book(self, bid, name, author, copies):
+        try:
+            with self.conn:
+                self.conn.execute("INSERT INTO books VALUES (?, ?, ?, ?)",
+                                  (bid, name, author, copies))
+        except sqlite3.IntegrityError:
+            raise ValueError("Book ID already exists!")
+
+    def books(self, query=""):
+        p = _like(query)
+        return self.conn.execute(
+            "SELECT * FROM books WHERE lower(id) LIKE ? ESCAPE '\\' "
+            "OR lower(name) LIKE ? ESCAPE '\\' OR lower(author) LIKE ? ESCAPE '\\' "
+            "ORDER BY id", (p, p, p)).fetchall()
+
+    def book(self, bid):
+        return self.conn.execute("SELECT * FROM books WHERE id = ?", (bid,)).fetchone()
+
+    def delete_book(self, bid):
+        if self.active_loans(book_id=bid):
+            raise ValueError("This book is currently issued to a student.")
+        with self.conn:
+            self.conn.execute("DELETE FROM books WHERE id = ?", (bid,))
+
+    # ---- loans
+    def active_loans(self, roll=None, book_id=None):
+        sql, args = "SELECT * FROM loans WHERE returned_on IS NULL", []
+        if roll is not None:
+            sql += " AND roll = ?"
+            args.append(roll)
+        if book_id is not None:
+            sql += " AND book_id = ?"
+            args.append(book_id)
+        return self.conn.execute(sql + " ORDER BY due_on, id", args).fetchall()
+
+    def books_by_roll(self):
+        out = {}
+        for loan in self.active_loans():
+            out.setdefault(loan["roll"], []).append(loan["book_id"])
+        return out
+
+    def loan(self, loan_id):
+        return self.conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+
+    def issue(self, roll, book_id, days=LOAN_DAYS, issued_on=None):
+        st, bk = self.student(roll), self.book(book_id)
+        if st is None or bk is None:
+            raise ValueError("Student or book not found.")
+        if self.active_loans(roll=roll, book_id=book_id):
+            raise ValueError("%s already has this book." % st["name"])
+        if bk["copies"] < 1:
+            raise ValueError("No copies of this book are available.")
+        issued = issued_on or date.today()
+        due = issued + timedelta(days=days)
+        with self.conn:
+            self.conn.execute("UPDATE books SET copies = copies - 1 WHERE id = ?", (book_id,))
+            cur = self.conn.execute(
+                "INSERT INTO loans (roll, student_name, book_id, book_name, issued_on, due_on) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (roll, st["name"], book_id, bk["name"], issued.isoformat(), due.isoformat()))
+        return self.loan(cur.lastrowid)
+
+    def return_book(self, roll, book_id, returned_on=None):
+        rows = self.active_loans(roll=roll, book_id=book_id)
+        if not rows:
+            raise ValueError("This student does not have that book.")
+        loan = rows[0]
+        on = returned_on or date.today()
+        late, fine = fine_for(loan["due_on"], on)
+        with self.conn:
+            self.conn.execute("UPDATE books SET copies = copies + 1 WHERE id = ?", (book_id,))
+            self.conn.execute("UPDATE loans SET returned_on = ?, fine = ? WHERE id = ?",
+                              (on.isoformat(), fine, loan["id"]))
+        return loan, late, fine
+
+    def history(self, query=""):
+        p = _like(query)
+        return self.conn.execute(
+            "SELECT * FROM loans WHERE lower(student_name) LIKE ? ESCAPE '\\' "
+            "OR lower(book_name) LIKE ? ESCAPE '\\' OR lower(book_id) LIKE ? ESCAPE '\\' "
+            "OR CAST(roll AS TEXT) LIKE ? ESCAPE '\\' ORDER BY id DESC", (p, p, p, p)).fetchall()
+
+    def fines_total(self):
+        return self.conn.execute("SELECT COALESCE(SUM(fine), 0) FROM loans").fetchone()[0]
+
+    def stats(self):
+        q = self.conn.execute
+        return {
+            "students": q("SELECT COUNT(*) FROM students").fetchone()[0],
+            "titles": q("SELECT COUNT(*) FROM books").fetchone()[0],
+            "copies": q("SELECT COALESCE(SUM(copies), 0) FROM books").fetchone()[0],
+            "issued": q("SELECT COUNT(*) FROM loans WHERE returned_on IS NULL").fetchone()[0],
+            "overdue": q("SELECT COUNT(*) FROM loans WHERE returned_on IS NULL AND due_on < ?",
+                         (date.today().isoformat(),)).fetchone()[0],
+        }
+
+    # ---- activity feed
+    def log(self, icon, text, colour):
+        with self.conn:
+            self.conn.execute("INSERT INTO activity (at, icon, text, colour) VALUES (?, ?, ?, ?)",
+                              (datetime.now().isoformat(timespec="seconds"), icon, text, colour))
+            self.conn.execute("DELETE FROM activity WHERE id NOT IN "
+                              "(SELECT id FROM activity ORDER BY id DESC LIMIT 200)")
+
+    def recent_activity(self, limit=8):
+        return self.conn.execute("SELECT * FROM activity ORDER BY id DESC LIMIT ?",
+                                 (limit,)).fetchall()
+
+    # ---- demo data
+    def has_data(self):
+        s = self.stats()
+        return bool(s["students"] or s["titles"])
+
+    def load_sample(self):
+        with self.conn:
+            self.conn.executemany("INSERT OR IGNORE INTO students VALUES (?, ?, ?)", [
+                (1, "Aarav", "10-A"), (2, "Meera", "10-B"),
+                (3, "Rahul", "11-A"), (4, "Sneha", "11-B")])
+            self.conn.executemany("INSERT OR IGNORE INTO books VALUES (?, ?, ?, ?)", [
+                ("B101", "Wings of Fire", "A.P.J. Abdul Kalam", 3),
+                ("B102", "The Alchemist", "Paulo Coelho", 1),
+                ("B103", "Malgudi Days", "R.K. Narayan", 4),
+                ("B104", "Godan", "Munshi Premchand", 2)])
+        if self.conn.execute("SELECT COUNT(*) FROM loans").fetchone()[0] == 0:
+            today = date.today()
+            self.issue(1, "B101", 14)                               # on time
+            self.issue(2, "B102", 14, today - timedelta(days=20))   # overdue
+            self.issue(3, "B103", 14, today - timedelta(days=25))   # returned late
+            self.return_book(3, "B103")
+
+
+# ------------------------------------------------------------------ widgets
 class HoverButton(tk.Label):
     """Flat colourful button that changes colour on hover."""
 
@@ -150,69 +413,204 @@ class GradientBanner(tk.Canvas):
                          anchor="e", fill="white", font=(FONT, 10, "bold"))
 
 
+class LoginScreen(tk.Frame):
+    """Sign-in form. On a brand-new database it asks you to create the first librarian."""
+
+    MAX_TRIES = 5
+    LOCK_SECONDS = 15
+
+    def __init__(self, parent, db, on_success):
+        super().__init__(parent, bg=BG)
+        self.db, self.on_success = db, on_success
+        self.first_run = not db.has_users()
+        self.failures, self.locked = 0, False
+        self.username, self.password, self.confirm = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.error, self.show_pw = tk.StringVar(), tk.BooleanVar(value=False)
+
+        banner = GradientBanner(self)
+        banner.pack(fill="x")
+        banner.set("Central Library",
+                   "Create your librarian account to get started" if self.first_run
+                   else "Librarian sign in")
+
+        card = make_card(self, padx=46, pady=34)
+        card.place(relx=0.5, rely=0.58, anchor="center")
+        tk.Label(card, text="📚", bg=CARD, font=(FONT, 34)).pack()
+        tk.Label(card, text="Create librarian account" if self.first_run else "Welcome back",
+                 bg=CARD, fg=TEXT, font=(FONT, 16, "bold")).pack(pady=(4, 0))
+        tk.Label(card, text="This account protects your library data." if self.first_run
+                 else "Sign in to manage the library", bg=CARD, fg=MUTED,
+                 font=(FONT, 9)).pack()
+
+        self.user_entry = labelled_entry(card, "Username", self.username)
+        entries = [self.user_entry, labelled_entry(card, "Password", self.password, show="•")]
+        self.pw_entries = [entries[1]]
+        if self.first_run:
+            confirm = labelled_entry(card, "Confirm password", self.confirm, show="•")
+            entries.append(confirm)
+            self.pw_entries.append(confirm)
+        for e in entries:
+            e.bind("<Return>", lambda _e: self.submit())
+
+        ttk.Checkbutton(card, text="Show password", variable=self.show_pw,
+                        style="Card.TCheckbutton", command=self._toggle_pw).pack(anchor="w", pady=(10, 0))
+        tk.Label(card, textvariable=self.error, bg=CARD, fg=RED, font=(FONT, 9, "bold"),
+                 wraplength=320, justify="left").pack(anchor="w", pady=(8, 0))
+        HoverButton(card, "Create account" if self.first_run else "🔓   Sign in",
+                    self.submit).pack(fill="x", pady=(12, 0))
+        tk.Label(self, text="Your data is stored locally in library.db", bg=BG, fg=MUTED,
+                 font=(FONT, 9)).pack(side="bottom", pady=14)
+        self.user_entry.focus_set()
+
+    def _toggle_pw(self):
+        for e in self.pw_entries:
+            e.config(show="" if self.show_pw.get() else "•")
+
+    def submit(self):
+        if self.locked:
+            return
+        user, pw = self.username.get().strip().lower(), self.password.get()
+        if self.first_run:
+            if len(user) < 3:
+                return self.error.set("Username must be at least 3 characters.")
+            if len(pw) < 6:
+                return self.error.set("Password must be at least 6 characters.")
+            if pw != self.confirm.get():
+                return self.error.set("Passwords do not match.")
+            try:
+                self.db.create_user(user, pw)
+            except ValueError as e:
+                return self.error.set(str(e))
+            return self.on_success(user)
+        if self.db.verify_user(user, pw):
+            return self.on_success(user)
+        self.failures += 1
+        if self.failures >= self.MAX_TRIES:
+            self.locked = True
+            self.error.set("Too many attempts. Try again in %d seconds." % self.LOCK_SECONDS)
+            self.after(self.LOCK_SECONDS * 1000, self._unlock)
+        else:
+            self.error.set("Wrong username or password. (%d attempts left)"
+                           % (self.MAX_TRIES - self.failures))
+
+    def _unlock(self):
+        self.locked, self.failures = False, 0
+        self.error.set("")
+
+
 # ------------------------------------------------------------------ app
 class LibraryApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Central Library - Library Management System")
-        self.geometry("1140x720")
-        self.minsize(1000, 640)
+        self.geometry("1260x780")
+        self.minsize(1100, 700)
         self.configure(bg=BG)
 
-        self.students = []
-        self.books = []
-        self.activity = []          # (time, icon, text, colour)
+        self.db = Database(DB_PATH)
+        self.user = None
         self.stat = {}
         self._toast = None
         self._toast_job = None
+        self.current_page = "dashboard"
 
         self.student_search = tk.StringVar()
         self.book_search = tk.StringVar()
+        self.history_search = tk.StringVar()
         self.students_count = tk.StringVar()
         self.books_count = tk.StringVar()
+        self.fines_text = tk.StringVar()
         self.hint = tk.StringVar()
-
-        self.current_page = "dashboard"
         self.theme_var = tk.StringVar(value=CURRENT_THEME)
+
+        self.empty_menu = tk.Menu(self)
         self._build_menu()
         self._setup_style()
-        self._build_layout()
-        self.show("dashboard")
-
         self.student_search.trace_add("write", lambda *_: self.refresh_students())
         self.book_search.trace_add("write", lambda *_: self.refresh_books())
+        self.history_search.trace_add("write", lambda *_: self.refresh_history())
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.show_login()
+
+    # -------------------------------------------------------------- session
+    def _on_close(self):
+        self.db.close()
+        self.destroy()
+
+    def _clear(self):
+        for w in self.winfo_children():
+            if w not in (self.menubar, self.empty_menu):
+                w.destroy()
+        self._toast = None
+
+    def show_login(self):
+        self.user = None
+        self.config(menu=self.empty_menu)
+        self._clear()
+        self.configure(bg=BG)
+        LoginScreen(self, self.db, self._login_ok).pack(fill="both", expand=True)
+
+    def _login_ok(self, username):
+        self.user = username
+        self.config(menu=self.menubar)
+        self._clear()
+        self._build_layout()
+        self.show("dashboard")
+        self.db.log("🔓", "%s signed in" % username, PRIMARY)
         self.refresh_all()
+        self.toast("Welcome, %s!" % username, "success")
+
+    def sign_out(self):
+        self.show_login()
+
+    def change_password(self):
+        old = simpledialog.askstring("Change password", "Current password:", show="•", parent=self)
+        if old is None:
+            return
+        if not self.db.verify_user(self.user, old):
+            return self.toast("Current password is wrong.", "error")
+        new = simpledialog.askstring("Change password", "New password (at least 6 characters):",
+                                     show="•", parent=self)
+        if new is None:
+            return
+        if len(new) < 6:
+            return self.toast("Password must be at least 6 characters.", "warn")
+        again = simpledialog.askstring("Change password", "Type the new password again:",
+                                       show="•", parent=self)
+        if again != new:
+            return self.toast("Passwords do not match.", "error")
+        self.db.change_password(self.user, new)
+        self.done("Password changed", "🔑", PRIMARY)
+        self.refresh_dashboard()
 
     # -------------------------------------------------------------- menu / themes
     def _build_menu(self):
         self.menubar = tk.Menu(self)
         file_menu = tk.Menu(self.menubar, tearoff=0)
         file_menu.add_command(label="Load sample data", command=self.load_sample)
+        file_menu.add_command(label="Change password...", command=self.change_password)
+        file_menu.add_command(label="Sign out", command=self.sign_out)
         file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.destroy)
+        file_menu.add_command(label="Exit", command=self._on_close)
         self.menubar.add_cascade(label="File", menu=file_menu)
         theme_menu = tk.Menu(self.menubar, tearoff=0)
         for name in THEMES:
             theme_menu.add_radiobutton(label=name, variable=self.theme_var, value=name,
                                        command=lambda: self.set_theme(self.theme_var.get()))
         self.menubar.add_cascade(label="Theme", menu=theme_menu)
-        self.config(menu=self.menubar)
 
     def set_theme(self, name):
-        """Switch colours live: rebuild the UI, keeping all data and the current page."""
+        """Switch colours live: rebuild the UI, keeping the current page."""
         if name == CURRENT_THEME:
             return
         apply_theme(name)
-        for w in self.winfo_children():
-            if w is not self.menubar:
-                w.destroy()
-        self._toast = None
+        self._clear()
         self.configure(bg=BG)
         self._setup_style()
         self._build_layout()
         self.show(self.current_page)
         self.refresh_all()
-        self.toast(f"Theme changed to {name}", "info")
+        self.toast("Theme changed to %s" % name, "info")
 
     # -------------------------------------------------------------- style
     def _setup_style(self):
@@ -221,11 +619,13 @@ class LibraryApp(tk.Tk):
         s.configure(".", font=(FONT, 10))
 
         field_bg, field_border = TINT_FIELD, TINT_BORDER
-        s.configure("Modern.TEntry", fieldbackground=field_bg, foreground=TEXT,
-                    bordercolor=field_border, lightcolor=field_border,
-                    darkcolor=field_border, padding=8, insertcolor=TEXT)
-        s.map("Modern.TEntry", bordercolor=[("focus", PRIMARY)],
-              lightcolor=[("focus", PRIMARY)], darkcolor=[("focus", PRIMARY)])
+        for name in ("Modern.TEntry", "Modern.TSpinbox"):
+            s.configure(name, fieldbackground=field_bg, foreground=TEXT,
+                        bordercolor=field_border, lightcolor=field_border,
+                        darkcolor=field_border, padding=8, insertcolor=TEXT,
+                        arrowcolor=PRIMARY, background=TINT_HEAD)
+            s.map(name, bordercolor=[("focus", PRIMARY)],
+                  lightcolor=[("focus", PRIMARY)], darkcolor=[("focus", PRIMARY)])
 
         s.configure("Modern.TCombobox", fieldbackground=field_bg, background=TINT_HEAD,
                     foreground=TEXT, bordercolor=field_border, lightcolor=field_border,
@@ -233,6 +633,8 @@ class LibraryApp(tk.Tk):
         s.map("Modern.TCombobox", fieldbackground=[("readonly", field_bg)],
               bordercolor=[("focus", PRIMARY)], lightcolor=[("focus", PRIMARY)],
               darkcolor=[("focus", PRIMARY)])
+        s.configure("Card.TCheckbutton", background=CARD, foreground=MUTED, font=(FONT, 9))
+        s.map("Card.TCheckbutton", background=[("active", CARD)])
         self.option_add("*TCombobox*Listbox.font", (FONT, 10))
         self.option_add("*TCombobox*Listbox.selectBackground", PRIMARY)
 
@@ -268,12 +670,18 @@ class LibraryApp(tk.Tk):
 
         self.nav = {}
         for key, label in [("dashboard", "🏠    Dashboard"), ("students", "🎓    Students"),
-                           ("books", "📘    Books"), ("issue", "🔄    Issue / Return")]:
+                           ("books", "📘    Books"), ("issue", "🔄    Issue / Return"),
+                           ("history", "🧾    History")]:
             b = NavButton(side, label, lambda k=key: self.show(k))
             b.pack(fill="x", pady=2)
             self.nav[key] = b
+
         tk.Label(side, text="Built with Python & Tkinter", bg=SIDEBAR, fg=SIDE_FOOT,
-                 font=(FONT, 8)).pack(side="bottom", pady=18)
+                 font=(FONT, 8)).pack(side="bottom", pady=(8, 16))
+        HoverButton(side, "🚪   Sign out", self.sign_out, SIDEBAR_HOVER, SIDEBAR_ACTIVE,
+                    anchor="w", padx=22, pady=10).pack(side="bottom", fill="x", padx=16)
+        tk.Label(side, text="Signed in as  %s" % (self.user or ""), bg=SIDEBAR, fg=SIDE_SUB,
+                 font=(FONT, 9, "bold")).pack(side="bottom", pady=(0, 10))
 
         main = tk.Frame(self, bg=BG)
         main.grid(row=0, column=1, sticky="nsew")
@@ -296,6 +704,7 @@ class LibraryApp(tk.Tk):
         self._build_students(self.pages["students"])
         self._build_books(self.pages["books"])
         self._build_issue(self.pages["issue"])
+        self._build_history(self.pages["history"])
 
     def show(self, key):
         self.current_page = key
@@ -311,12 +720,13 @@ class LibraryApp(tk.Tk):
             tk.Label(parent, text=sub, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
 
     def _field(self, parent, label, var):
-        tk.Label(parent, text=label.upper(), bg=CARD, fg=MUTED,
-                 font=(FONT, 8, "bold")).pack(anchor="w", pady=(14, 4))
-        e = ttk.Entry(parent, textvariable=var, style="Modern.TEntry", width=30,
-                      font=(FONT, 10))
-        e.pack(fill="x")
-        return e
+        return labelled_entry(parent, label, var)
+
+    def _search_box(self, parent, var):
+        sbox = tk.Frame(parent, bg=CARD)
+        tk.Label(sbox, text="🔍", bg=CARD, font=(FONT, 11)).pack(side="left", padx=(0, 6))
+        ttk.Entry(sbox, textvariable=var, style="Modern.TEntry", width=24).pack(side="left")
+        return sbox
 
     def _make_tree(self, parent, columns):
         wrap = tk.Frame(parent, bg=CARD)
@@ -352,52 +762,52 @@ class LibraryApp(tk.Tk):
             self._toast.destroy()
         if self._toast_job is not None:
             self.after_cancel(self._toast_job)
-        self._toast = tk.Label(self, text=f"{icon}   {message}", bg=colour, fg="white",
-                               font=(FONT, 10, "bold"), padx=20, pady=12)
+        self._toast = tk.Label(self, text="%s   %s" % (icon, message), bg=colour,
+                               fg=_ink(colour), font=(FONT, 10, "bold"), padx=20, pady=12)
         self._toast.place(relx=1.0, rely=1.0, x=-28, y=-28, anchor="se")
         self._toast.lift()
-        self._toast_job = self.after(3200, self._hide_toast)
+        self._toast_job = self.after(3600, self._hide_toast)
 
     def _hide_toast(self):
         if self._toast is not None:
             self._toast.destroy()
             self._toast = None
 
-    def done(self, message, icon, colour):
-        self.toast(message, "success")
-        self.activity.insert(0, (datetime.now().strftime("%I:%M %p"), icon, message, colour))
-        del self.activity[50:]
+    def done(self, message, icon, colour, kind="success"):
+        self.toast(message, kind)
+        self.db.log(icon, message, colour)
 
     # -------------------------------------------------------------- dashboard
     def _build_dashboard(self, page):
-        for i in range(4):
+        for i in range(5):
             page.columnconfigure(i, weight=1, uniform="stat")
         page.rowconfigure(1, weight=1)
-        tiles = [("students", "🎓", "Students registered", SIDEBAR),
+        tiles = [("students", "🎓", "Students", SIDEBAR),
                  ("titles", "📘", "Book titles", PRIMARY),
                  ("copies", "✅", "Copies available", MOSS),
-                 ("issued", "📤", "Books issued", LIME)]
+                 ("issued", "📤", "Books issued", LIME),
+                 ("overdue", "⏰", "Overdue", RED)]
+        self.stat = {}
         for i, (key, icon, caption, colour) in enumerate(tiles):
             ink = _ink(colour)
             sub = _lerp(colour, ink, 0.85 if ink == "#ffffff" else 0.7)
-            tile = tk.Frame(page, bg=colour, padx=22, pady=18)
-            tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0 if i == 3 else 8))
+            tile = tk.Frame(page, bg=colour, padx=20, pady=18)
+            tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 7, 0 if i == 4 else 7))
             tk.Label(tile, text=icon, bg=colour, fg=ink, font=(FONT, 20)).pack(anchor="w")
             self.stat[key] = tk.StringVar(value="0")
             tk.Label(tile, textvariable=self.stat[key], bg=colour, fg=ink,
                      font=(FONT, 32, "bold")).pack(anchor="w")
-            tk.Label(tile, text=caption, bg=colour, fg=sub,
-                     font=(FONT, 10)).pack(anchor="w")
+            tk.Label(tile, text=caption, bg=colour, fg=sub, font=(FONT, 10)).pack(anchor="w")
 
         low = tk.Frame(page, bg=BG)
-        low.grid(row=1, column=0, columnspan=4, sticky="nsew", pady=(22, 0))
+        low.grid(row=1, column=0, columnspan=5, sticky="nsew", pady=(22, 0))
         low.columnconfigure(0, weight=3)
         low.columnconfigure(1, weight=2)
         low.rowconfigure(0, weight=1)
 
         feed = make_card(low, padx=24, pady=20)
         feed.grid(row=0, column=0, sticky="nsew", padx=(0, 11))
-        self._title(feed, "Recent activity", "Everything you do shows up here")
+        self._title(feed, "Recent activity", "Saved permanently, even after you close the app")
         self.feed_body = tk.Frame(feed, bg=CARD)
         self.feed_body.pack(fill="both", expand=True, pady=(14, 0))
 
@@ -422,23 +832,24 @@ class LibraryApp(tk.Tk):
         self.e_b_id.focus_set()
 
     def refresh_dashboard(self):
-        self.stat["students"].set(len(self.students))
-        self.stat["titles"].set(len(self.books))
-        self.stat["copies"].set(sum(b["copies"] for b in self.books))
-        self.stat["issued"].set(sum(len(s["books"]) for s in self.students))
+        for key, value in self.db.stats().items():
+            self.stat[key].set(value)
 
         for w in self.feed_body.winfo_children():
             w.destroy()
-        if not self.activity:
+        rows = self.db.recent_activity(8)
+        if not rows:
             tk.Label(self.feed_body, text="Nothing yet. Add a student or a book,\n"
                      "or load the sample data to see it in action.",
                      bg=CARD, fg=MUTED, font=(FONT, 10), justify="left").pack(anchor="w", pady=20)
             return
-        for when, icon, text, colour in self.activity[:8]:
+        for r in rows:
+            at = datetime.fromisoformat(r["at"])
+            when = at.strftime("%I:%M %p") if at.date() == date.today() else at.strftime("%d %b")
             row = tk.Frame(self.feed_body, bg=CARD)
             row.pack(fill="x", pady=5)
-            tk.Label(row, text="●", bg=CARD, fg=colour, font=(FONT, 10)).pack(side="left")
-            tk.Label(row, text=f" {icon}  {text}", bg=CARD, fg=TEXT,
+            tk.Label(row, text="●", bg=CARD, fg=r["colour"], font=(FONT, 10)).pack(side="left")
+            tk.Label(row, text=" %s  %s" % (r["icon"], r["text"]), bg=CARD, fg=TEXT,
                      font=(FONT, 10)).pack(side="left")
             tk.Label(row, text=when, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="right")
 
@@ -469,15 +880,11 @@ class LibraryApp(tk.Tk):
                  font=(FONT, 9)).pack(anchor="w")
         HoverButton(top, "🗑  Delete", self.delete_student, RED, RED_DARK,
                     padx=14, pady=8).pack(side="right")
-        sbox = tk.Frame(top, bg=CARD)
-        sbox.pack(side="right", padx=14)
-        tk.Label(sbox, text="🔍", bg=CARD, font=(FONT, 11)).pack(side="left", padx=(0, 6))
-        ttk.Entry(sbox, textvariable=self.student_search, style="Modern.TEntry",
-                  width=24).pack(side="left")
+        self._search_box(top, self.student_search).pack(side="right", padx=14)
 
         wrap, self.students_tree = self._make_tree(right, [
-            ("roll", "Roll No", 80), ("name", "Name", 200),
-            ("class", "Class", 100), ("books", "Books Issued", 260)])
+            ("roll", "Roll No", 80), ("name", "Name", 180),
+            ("class", "Class", 90), ("books", "Books Issued", 240)])
         wrap.pack(fill="both", expand=True, pady=(16, 0))
 
     def add_student(self):
@@ -487,13 +894,13 @@ class LibraryApp(tk.Tk):
             return self.toast("Please fill in all the fields.", "warn")
         if not roll_text.isdigit():
             return self.toast("Roll number must be a number.", "error")
-        roll = int(roll_text)
-        if self._find_student(roll):
-            return self.toast(f"Roll number {roll} already exists.", "error")
-        self.students.append({"name": name, "roll": roll, "class": std, "books": []})
+        try:
+            self.db.add_student(int(roll_text), name, std)
+        except ValueError as e:
+            return self.toast(str(e), "error")
         for v in (self.s_name, self.s_roll, self.s_class):
             v.set("")
-        self.done(f"Student {name} added", "🎓", PRIMARY)
+        self.done("Student %s added" % name, "🎓", PRIMARY)
         self.refresh_all()
         self.e_s_name.focus_set()
 
@@ -501,34 +908,34 @@ class LibraryApp(tk.Tk):
         sel = self.students_tree.selection()
         if not sel:
             return self.toast("Click a student in the table first.", "warn")
-        student = self._find_student(int(sel[0]))
-        if student["books"]:
-            return self.toast(f"{student['name']} still has books. Return them first.", "error")
-        if messagebox.askyesno("Confirm delete", f"Delete {student['name']} (Roll {student['roll']})?"):
-            self.students.remove(student)
-            self.done(f"Student {student['name']} deleted", "🗑", RED)
+        roll = int(sel[0])
+        st = self.db.student(roll)
+        if self.db.active_loans(roll=roll):
+            return self.toast("%s still has books. Return them first." % st["name"], "error")
+        if messagebox.askyesno("Confirm delete", "Delete %s (Roll %d)?" % (st["name"], roll)):
+            self.db.delete_student(roll)
+            self.done("Student %s deleted" % st["name"], "🗑", RED)
             self.refresh_all()
 
     def refresh_students(self):
         tree = self.students_tree
         tree.delete(*tree.get_children())
-        q = self.student_search.get().strip().lower()
-        shown = 0
-        for st in self.students:
-            if q and q not in st["name"].lower() and q not in str(st["roll"]):
-                continue
-            tags = ("odd",) if shown % 2 else ()
-            if st["books"]:
+        q = self.student_search.get().strip()
+        rows = self.db.students(q)
+        by_roll = self.db.books_by_roll()
+        for i, st in enumerate(rows):
+            books = by_roll.get(st["roll"], [])
+            tags = ("odd",) if i % 2 else ()
+            if books:
                 tags += ("active",)
             tree.insert("", "end", iid=str(st["roll"]), tags=tags,
-                        values=(st["roll"], st["name"], st["class"],
-                                ", ".join(st["books"]) or "-"))
-            shown += 1
-        total = len(self.students)
-        self.students_count.set(f"{shown} of {total} shown" if q else f"{total} registered")
+                        values=(st["roll"], st["name"], st["class"], ", ".join(books) or "-"))
+        total = self.db.stats()["students"]
+        self.students_count.set("%d of %d shown" % (len(rows), total) if q
+                                else "%d registered" % total)
         if total == 0:
             self._set_empty(tree, "No students yet. Add one using the form.")
-        elif shown == 0:
+        elif not rows:
             self._set_empty(tree, "No students match your search.")
         else:
             self._set_empty(tree, "")
@@ -562,15 +969,11 @@ class LibraryApp(tk.Tk):
                  font=(FONT, 9)).pack(anchor="w")
         HoverButton(top, "🗑  Delete", self.delete_book, RED, RED_DARK,
                     padx=14, pady=8).pack(side="right")
-        sbox = tk.Frame(top, bg=CARD)
-        sbox.pack(side="right", padx=14)
-        tk.Label(sbox, text="🔍", bg=CARD, font=(FONT, 11)).pack(side="left", padx=(0, 6))
-        ttk.Entry(sbox, textvariable=self.book_search, style="Modern.TEntry",
-                  width=24).pack(side="left")
+        self._search_box(top, self.book_search).pack(side="right", padx=14)
 
         wrap, self.books_tree = self._make_tree(right, [
-            ("id", "Book ID", 80), ("name", "Book Name", 210), ("author", "Author", 170),
-            ("copies", "Copies", 70), ("status", "Status", 110)])
+            ("id", "Book ID", 80), ("name", "Book Name", 200), ("author", "Author", 160),
+            ("copies", "Copies", 65), ("status", "Status", 110)])
         wrap.pack(fill="both", expand=True, pady=(16, 0))
 
     def add_book(self):
@@ -580,13 +983,14 @@ class LibraryApp(tk.Tk):
             return self.toast("Please fill in all the fields.", "warn")
         if not copies_text.isdigit() or int(copies_text) < 1:
             return self.toast("Copies must be a whole number of 1 or more.", "error")
-        if self._find_book(bid):
-            return self.toast("Book ID already exists!", "error")
-        self.books.append({"id": bid, "name": name, "author": author, "copies": int(copies_text)})
+        try:
+            self.db.add_book(bid, name, author, int(copies_text))
+        except ValueError as e:
+            return self.toast(str(e), "error")
         for v in (self.b_id, self.b_name, self.b_author):
             v.set("")
         self.b_copies.set("1")
-        self.done(f"Book '{name}' added", "📘", MOSS)
+        self.done("Book '%s' added" % name, "📘", MOSS)
         self.refresh_all()
         self.e_b_id.focus_set()
 
@@ -594,38 +998,34 @@ class LibraryApp(tk.Tk):
         sel = self.books_tree.selection()
         if not sel:
             return self.toast("Click a book in the table first.", "warn")
-        book = self._find_book(sel[0])
-        if any(book["id"] in st["books"] for st in self.students):
+        book = self.db.book(sel[0])
+        if self.db.active_loans(book_id=book["id"]):
             return self.toast("This book is currently issued to a student.", "error")
-        if messagebox.askyesno("Confirm delete", f"Delete '{book['name']}'?"):
-            self.books.remove(book)
-            self.done(f"Book '{book['name']}' deleted", "🗑", RED)
+        if messagebox.askyesno("Confirm delete", "Delete '%s'?" % book["name"]):
+            self.db.delete_book(book["id"])
+            self.done("Book '%s' deleted" % book["name"], "🗑", RED)
             self.refresh_all()
 
     def refresh_books(self):
         tree = self.books_tree
         tree.delete(*tree.get_children())
-        q = self.book_search.get().strip().lower()
-        shown = 0
-        for b in self.books:
-            if q and q not in b["id"].lower() and q not in b["name"].lower() \
-                    and q not in b["author"].lower():
-                continue
+        q = self.book_search.get().strip()
+        rows = self.db.books(q)
+        for i, b in enumerate(rows):
             if b["copies"] == 0:
                 status, tag = "✖ Out of stock", "out"
             elif b["copies"] == 1:
                 status, tag = "⚠ Last copy", "low"
             else:
                 status, tag = "✔ Available", ""
-            tags = (("odd",) if shown % 2 else ()) + ((tag,) if tag else ())
+            tags = (("odd",) if i % 2 else ()) + ((tag,) if tag else ())
             tree.insert("", "end", iid=b["id"], tags=tags,
                         values=(b["id"], b["name"], b["author"], b["copies"], status))
-            shown += 1
-        total = len(self.books)
-        self.books_count.set(f"{shown} of {total} shown" if q else f"{total} titles")
+        total = self.db.stats()["titles"]
+        self.books_count.set("%d of %d shown" % (len(rows), total) if q else "%d titles" % total)
         if total == 0:
             self._set_empty(tree, "No books yet. Add one using the form.")
-        elif shown == 0:
+        elif not rows:
             self._set_empty(tree, "No books match your search.")
         else:
             self._set_empty(tree, "")
@@ -639,6 +1039,8 @@ class LibraryApp(tk.Tk):
         form.grid(row=0, column=0, sticky="ns", padx=(0, 22))
         self._title(form, "Issue or return", "Pick a student and a book")
         self.i_student, self.i_book = tk.StringVar(), tk.StringVar()
+        self.i_days = tk.StringVar(value=str(LOAN_DAYS))
+        self.i_days.trace_add("write", lambda *_: self.update_hint())
 
         tk.Label(form, text="STUDENT", bg=CARD, fg=MUTED,
                  font=(FONT, 8, "bold")).pack(anchor="w", pady=(14, 4))
@@ -650,22 +1052,27 @@ class LibraryApp(tk.Tk):
         self.book_combo = ttk.Combobox(form, textvariable=self.i_book, state="readonly",
                                        style="Modern.TCombobox", width=32, font=(FONT, 10))
         self.book_combo.pack(fill="x")
+        tk.Label(form, text="LOAN PERIOD (DAYS)", bg=CARD, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w", pady=(14, 4))
+        ttk.Spinbox(form, from_=1, to=60, textvariable=self.i_days, width=8,
+                    style="Modern.TSpinbox", font=(FONT, 10)).pack(anchor="w")
         self.student_combo.bind("<<ComboboxSelected>>", self.update_hint)
         self.book_combo.bind("<<ComboboxSelected>>", self.update_hint)
 
         tk.Label(form, textvariable=self.hint, bg=TINT_HEAD, fg=PRIMARY_DARK, justify="left",
                  anchor="w", font=(FONT, 9, "bold"), padx=12, pady=10).pack(fill="x", pady=(16, 0))
-        HoverButton(form, "📤   Issue Book", self.issue_book, FOREST, FOREST_DARK).pack(fill="x", pady=(20, 8))
+        HoverButton(form, "📤   Issue Book", self.issue_book, FOREST, FOREST_DARK).pack(fill="x", pady=(18, 8))
         HoverButton(form, "📥   Return Book", self.return_book, LIME, LIME_DARK).pack(fill="x")
-        tk.Label(form, text="Tip: click a row on the right\nto fill in a return quickly.",
-                 bg=CARD, fg=MUTED, font=(FONT, 9), justify="left").pack(anchor="w", pady=(16, 0))
+        tk.Label(form, text="Late returns cost %s%d per day.\nTip: click a row on the right\nto fill in a return quickly."
+                 % (CURRENCY, FINE_PER_DAY), bg=CARD, fg=MUTED, font=(FONT, 9),
+                 justify="left").pack(anchor="w", pady=(14, 0))
 
         right = make_card(page, padx=24, pady=22)
         right.grid(row=0, column=1, sticky="nsew")
-        self._title(right, "Currently issued", "Books that are out with students")
+        self._title(right, "Currently issued", "Sorted by due date, most urgent first")
         wrap, self.issues_tree = self._make_tree(right, [
-            ("roll", "Roll No", 80), ("student", "Student", 170),
-            ("bid", "Book ID", 90), ("title", "Book", 240)])
+            ("student", "Student", 125), ("book", "Book", 150),
+            ("due", "Due", 105), ("status", "Status", 165)])
         wrap.pack(fill="both", expand=True, pady=(16, 0))
         self.issues_tree.bind("<<TreeviewSelect>>", self._pick_issue)
 
@@ -680,109 +1087,162 @@ class LibraryApp(tk.Tk):
         roll, bid = self._selected_roll_and_book()
         if roll is None:
             return
-        student, book = self._find_student(roll), self._find_book(bid)
-        if bid in student["books"]:
-            return self.toast(f"{student['name']} already has this book.", "error")
-        if book["copies"] < 1:
-            return self.toast("No copies of this book are available.", "error")
-        book["copies"] -= 1
-        student["books"].append(bid)
-        self.done(f"'{book['name']}' issued to {student['name']}", "📤", FOREST)
+        try:
+            days = int(self.i_days.get())
+        except ValueError:
+            return self.toast("Loan period must be a whole number of days.", "error")
+        if not 1 <= days <= 60:
+            return self.toast("Loan period must be between 1 and 60 days.", "error")
+        try:
+            loan = self.db.issue(roll, bid, days)
+        except ValueError as e:
+            return self.toast(str(e), "error")
+        self.done("'%s' issued to %s, due %s" % (loan["book_name"], loan["student_name"],
+                                                 fmt(loan["due_on"])), "📤", FOREST)
         self.refresh_all()
 
     def return_book(self):
         roll, bid = self._selected_roll_and_book()
         if roll is None:
             return
-        student, book = self._find_student(roll), self._find_book(bid)
-        if bid not in student["books"]:
-            return self.toast(f"{student['name']} does not have this book.", "error")
-        student["books"].remove(bid)
-        book["copies"] += 1
-        self.done(f"'{book['name']}' returned by {student['name']}", "📥", LIME)
-        self.refresh_all()
+        try:
+            loan, late, fine = self.db.return_book(roll, bid)
+        except ValueError as e:
+            return self.toast(str(e), "error")
+        if fine:
+            self.done("'%s' returned by %s, fine %s%d" % (loan["book_name"], loan["student_name"],
+                                                         CURRENCY, fine), "📥", WARN, "warn")
+            self.refresh_all()
+            messagebox.showinfo(
+                "Fine to collect",
+                "%s returned '%s' %d day%s late.\n\nFine to collect: %s%d\n(%s%d per day)"
+                % (loan["student_name"], loan["book_name"], late, "" if late == 1 else "s",
+                   CURRENCY, fine, CURRENCY, FINE_PER_DAY))
+        else:
+            self.done("'%s' returned by %s on time" % (loan["book_name"], loan["student_name"]),
+                      "📥", LIME_DARK)
+            self.refresh_all()
 
     def _pick_issue(self, _event):
         sel = self.issues_tree.selection()
         if not sel:
             return
-        values = self.issues_tree.item(sel[0], "values")
-        student, book = self._find_student(int(values[0])), self._find_book(str(values[2]))
-        if student and book:
-            self.i_student.set(f"{student['roll']} - {student['name']}")
-            self.i_book.set(f"{book['id']} - {book['name']}")
+        loan = self.db.loan(int(sel[0]))
+        if loan:
+            self.i_student.set("%d - %s" % (loan["roll"], loan["student_name"]))
+            self.i_book.set("%s - %s" % (loan["book_id"], loan["book_name"]))
             self.update_hint()
 
     def update_hint(self, _event=None):
         lines = []
         s, b = self.i_student.get(), self.i_book.get()
         if s:
-            st = self._find_student(int(s.split(" - ")[0]))
+            st = self.db.student(int(s.split(" - ")[0]))
             if st:
-                n = len(st["books"])
-                lines.append(f"🎓  {st['name']} has {n} book{'s' if n != 1 else ''} issued")
+                n = len(self.db.active_loans(roll=st["roll"]))
+                lines.append("🎓  %s has %d book%s issued" % (st["name"], n, "" if n == 1 else "s"))
         if b:
-            bk = self._find_book(b.split(" - ")[0])
+            bk = self.db.book(b.split(" - ")[0])
             if bk:
-                lines.append(f"📘  {bk['copies']} cop{'y' if bk['copies'] == 1 else 'ies'} available")
+                lines.append("📘  %d cop%s available" % (bk["copies"], "y" if bk["copies"] == 1 else "ies"))
+        if s and b:
+            try:
+                due = date.today() + timedelta(days=int(self.i_days.get()))
+                lines.append("📅  Would be due on %s" % fmt(due.isoformat()))
+            except ValueError:
+                pass
         self.hint.set("\n".join(lines) if lines else "Select a student and a book to see details")
 
     def refresh_issues(self):
         tree = self.issues_tree
         tree.delete(*tree.get_children())
-        n = 0
-        for st in self.students:
-            for bid in st["books"]:
-                book = self._find_book(bid)
-                tags = ("odd",) if n % 2 else ()
-                tree.insert("", "end", iid=f"{st['roll']}|{bid}", tags=tags,
-                            values=(st["roll"], st["name"], bid, book["name"] if book else "?"))
-                n += 1
-        self._set_empty(tree, "" if n else "No books are issued right now.")
+        loans = self.db.active_loans()
+        for i, ln in enumerate(loans):
+            text, tag = loan_status(ln["due_on"])
+            tags = (("odd",) if i % 2 else ()) + ((tag,) if tag else ())
+            tree.insert("", "end", iid=str(ln["id"]), tags=tags,
+                        values=("%s (%d)" % (ln["student_name"], ln["roll"]),
+                                "%s [%s]" % (ln["book_name"], ln["book_id"]),
+                                fmt(ln["due_on"]), text))
+        self._set_empty(tree, "" if loans else "No books are issued right now.")
 
     def refresh_combos(self):
-        self.student_combo["values"] = [f"{s['roll']} - {s['name']}" for s in self.students]
-        self.book_combo["values"] = [f"{b['id']} - {b['name']}" for b in self.books]
+        self.student_combo["values"] = ["%d - %s" % (s["roll"], s["name"]) for s in self.db.students()]
+        self.book_combo["values"] = ["%s - %s" % (b["id"], b["name"]) for b in self.db.books()]
         if self.i_student.get() not in self.student_combo["values"]:
             self.i_student.set("")
         if self.i_book.get() not in self.book_combo["values"]:
             self.i_book.set("")
         self.update_hint()
 
+    # -------------------------------------------------------------- history page
+    def _build_history(self, page):
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(0, weight=1)
+        card = make_card(page, padx=24, pady=22)
+        card.grid(row=0, column=0, sticky="nsew")
+        top = tk.Frame(card, bg=CARD)
+        top.pack(fill="x")
+        left = tk.Frame(top, bg=CARD)
+        left.pack(side="left")
+        self._title(left, "All loans", "Search by student, roll number or book")
+        tk.Label(top, textvariable=self.fines_text, bg=TINT_HEAD, fg=PRIMARY_DARK,
+                 font=(FONT, 10, "bold"), padx=14, pady=8).pack(side="right")
+        self._search_box(top, self.history_search).pack(side="right", padx=14)
+
+        wrap, self.history_tree = self._make_tree(card, [
+            ("student", "Student", 150), ("book", "Book", 180), ("issued", "Issued", 95),
+            ("due", "Due", 95), ("returned", "Returned", 95), ("fine", "Fine", 90),
+            ("status", "Status", 130)])
+        wrap.pack(fill="both", expand=True, pady=(16, 0))
+
+    def refresh_history(self):
+        tree = self.history_tree
+        tree.delete(*tree.get_children())
+        rows = self.db.history(self.history_search.get().strip())
+        today = date.today()
+        for i, ln in enumerate(rows):
+            if ln["returned_on"]:
+                late = ln["fine"] > 0
+                status, tag = ("⚠ Returned late", "low") if late else ("✔ Returned", "")
+                fine, returned = ("%s%d" % (CURRENCY, ln["fine"]) if late else "-"), fmt(ln["returned_on"])
+            else:
+                owed = fine_for(ln["due_on"], today)[1]
+                if owed:
+                    status, tag, fine = "✖ Overdue", "out", "%s%d due" % (CURRENCY, owed)
+                else:
+                    status, tag, fine = "📤 On loan", "active", "-"
+                returned = "-"
+            tags = (("odd",) if i % 2 else ()) + ((tag,) if tag else ())
+            tree.insert("", "end", iid=str(ln["id"]), tags=tags,
+                        values=("%s (%d)" % (ln["student_name"], ln["roll"]), ln["book_name"],
+                                fmt(ln["issued_on"]), fmt(ln["due_on"]), returned, fine, status))
+        self.fines_text.set("Fines collected: %s%d" % (CURRENCY, self.db.fines_total()))
+        total = self.db.conn.execute("SELECT COUNT(*) FROM loans").fetchone()[0]
+        if total == 0:
+            self._set_empty(tree, "No loans yet. Issue a book to start the history.")
+        elif not rows:
+            self._set_empty(tree, "No loans match your search.")
+        else:
+            self._set_empty(tree, "")
+
     # -------------------------------------------------------------- shared
-    def _find_student(self, roll):
-        return next((s for s in self.students if s["roll"] == roll), None)
-
-    def _find_book(self, bid):
-        return next((b for b in self.books if b["id"] == bid), None)
-
     def refresh_all(self):
         self.refresh_students()
         self.refresh_books()
         self.refresh_issues()
+        self.refresh_history()
         self.refresh_combos()
         self.refresh_dashboard()
 
     def load_sample(self):
-        if (self.students or self.books) and not messagebox.askyesno(
+        if self.user is None:
+            return
+        if self.db.has_data() and not messagebox.askyesno(
                 "Load sample data", "This adds sample entries to your current data. Continue?"):
             return
-        for name, roll, std in [("Aarav", 1, "10-A"), ("Meera", 2, "10-B"),
-                                ("Rahul", 3, "11-A"), ("Sneha", 4, "11-B")]:
-            if not self._find_student(roll):
-                self.students.append({"name": name, "roll": roll, "class": std, "books": []})
-        for bid, name, author, copies in [("B101", "Wings of Fire", "A.P.J. Abdul Kalam", 3),
-                                          ("B102", "The Alchemist", "Paulo Coelho", 1),
-                                          ("B103", "Malgudi Days", "R.K. Narayan", 4),
-                                          ("B104", "Godan", "Munshi Premchand", 2)]:
-            if not self._find_book(bid):
-                self.books.append({"id": bid, "name": name, "author": author, "copies": copies})
-        for roll, bid in [(1, "B101"), (2, "B102")]:
-            st, bk = self._find_student(roll), self._find_book(bid)
-            if st and bk and bid not in st["books"] and bk["copies"] > 0:
-                bk["copies"] -= 1
-                st["books"].append(bid)
-        self.done("Sample data loaded", "✨", LIME)
+        self.db.load_sample()
+        self.done("Sample data loaded", "✨", LIME_DARK)
         self.refresh_all()
 
 
